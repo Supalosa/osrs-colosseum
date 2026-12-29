@@ -4,6 +4,15 @@
 
 Originally written by [Backseat](https://bistools.github.io/inferno.html) and [iFreedive](https://ifreedive-osrs.github.io/).
 
+## Wave solver
+
+The panel above the board finds the quickest inputs, or the fewest clicks, that stack two NPCs or bring them to
+chosen tiles, and plays them back. The search is in `src/solver`, copied from
+[ColosseumTrainer](https://github.com/Supalosa/ColosseumTrainer), and runs in a web worker.
+
+For stacking, NPC collision on the board follows the game's clip flags: running through an NPC frees its tiles until it
+next tries to move, the red-x'd NPC stays put while you are under it, and any other NPC you are under steps randomly.
+
 ## Installation
 
     npm install

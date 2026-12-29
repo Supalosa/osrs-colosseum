@@ -12,9 +12,11 @@ import { LineOfSight } from "./lineOfSight";
 
 import "./App.css";
 import { NpcType } from "./constants";
+import { SolverPanel } from "./SolverPanel";
 
 function App() {
   const [isDragging, setDragging] = useState(false);
+  const [notice, setNotice] = useState("");
 
   const [lineOfSight, setLineOfSight] = useState<LineOfSight | null>(null);
   
@@ -38,9 +40,16 @@ function App() {
       return;
     }
     const newLos = new LineOfSight();
+    newLos.onNotice = setNotice;
     newLos.initDOM(canvas);
     setLineOfSight(newLos);
   }
+
+  useEffect(() => {
+    if (!notice) return;
+    const timer = setTimeout(() => setNotice(""), 4000);
+    return () => clearTimeout(timer);
+  }, [notice]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -297,9 +306,10 @@ function App() {
           <span>Venator</span>
         </div>
       </div>
-      <div className="frame">
+      {lineOfSight && uiState && <SolverPanel los={lineOfSight} ui={uiState} notify={setNotice} />}
+      <div className="frame play-frame">
         <span id="replayIndicator">
-          {currentReplayLength ? (
+          {currentReplayLength && uiState?.playbackLength === null ? (
             <strong>
               <span style={{ color: "#FF0000" }}>
                 Replay: Tick {replayTick} / {currentReplayLength}
@@ -317,9 +327,9 @@ function App() {
         <button
           onClick={() => lineOfSight?.toggleAutoReplay()}
           id="replayAutoButton"
-          hidden={currentReplayLength === null}
+          hidden={currentReplayLength === null && uiState?.playbackLength === null}
         >
-          {isReplaying ? "Pause" : "Play"}
+          {isReplaying || uiState?.isPlaying ? "Pause" : "Play"}
         </button>
         <button
           onClick={() => lineOfSight?.step(true)}
@@ -331,7 +341,7 @@ function App() {
           disabled={!uiState?.hasNpcs}
           onClick={() => {
             if (lineOfSight?.randomiseSpawns() === false) {
-              alert("There aren't enough unblocked spawn tiles for all NPCs.");
+              setNotice("There aren't enough unblocked spawn tiles for all NPCs.");
             }
           }}
         >
@@ -342,16 +352,17 @@ function App() {
         ref={handleCanvas}
         onSelect={() => false}
         onContextMenu={(e) => lineOfSight?.onCanvasRightClick(e)}
-        onMouseDown={(e) => lineOfSight?.onCanvasMouseDown(e)}
-        onMouseUp={(e) => {
+        onPointerDown={(e) => lineOfSight?.onCanvasMouseDown(e)}
+        onPointerUp={(e) => {
           lineOfSight?.onCanvasMouseUp(e);
           handleMaybeDrop?.();
         }}
         onDoubleClick={(e) => lineOfSight?.onCanvasDblClick(e)}
         onWheel={(e) => lineOfSight?.onCanvasMouseWheel(e)}
-        onMouseMove={(e) => lineOfSight?.onCanvasMouseMove(e)}
-        onMouseOut={() => lineOfSight?.onCanvasMouseOut()}
+        onPointerMove={(e) => lineOfSight?.onCanvasMouseMove(e)}
+        onPointerLeave={() => lineOfSight?.onCanvasMouseOut()}
       />
+      <div className="notice" role="status">{notice && <span>{notice}</span>}</div>
       <p className="footer">
         Based on{" "}
         <a href="https://ifreedive-osrs.github.io/">ifreedive's tool</a> which

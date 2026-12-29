@@ -2,6 +2,10 @@ import { Coordinates, Mob, MobExtra, MobSpec, ReplayData, TapeEntry } from "./ty
 import { blockedTileRanges, DELAY_FIRST_ATTACK_TICKS, MANTICORE, MANTICORE_ATTACKS, MANTICORE_CHARGE_TIME, MANTICORE_DELAY, MANTICORE_PATTERNS, MINOTAUR, MINOTAUR_HEAL_COLOR, MINOTAUR_HEAL_RANGE, MM3_PATTERNS, MODE_PLAYER, NPC_INFO, NPC_TYPES, NpcType, STANDARD_PATTERNS } from "./constants";
 
 import { canBounce, getCenterTile } from "./venator";
+import { drawPlayback, drawSetup } from "./overlay";
+import type { Playback } from "./overlay";
+import { getArena } from "./solver/arena";
+import { fromLosPoint, toLosPoint } from "./solver/losUrl";
 import { computeReplayBounds, convertMobSpecToMob, copyQ, decodeURL, encodeCoordinate, extendBounds, getMobSpec, getReplayURL, getSpawnUrl, record } from "./utils";
 
 const PILLAR_COORDS = [
@@ -28,19 +32,45 @@ const SPAWNS: Coordinates[] = [
 const B5_ORIGIN_TILE: Coordinates = [7, 15];
 
 const MAX_EXPORT_LENGTH = 128;
-const TILE_SIZE = 20;
-const MAP_WIDTH = 34;
+export const TILE_SIZE = 20;
+export const MAP_WIDTH = 34;
 const MAP_HEIGHT = 34;
 // Max range tested for venator LOS (note that this is a post-filter over the venator geometry rules)
 const VENATOR_LOS_RANGE = 10;
-const TICKER_WIDTH = 9;
+export const TICKER_WIDTH = 9;
 const TICKER_START_X = MAP_WIDTH * TILE_SIZE;
 const CANVAS_WIDTH = TICKER_START_X + TICKER_WIDTH * TILE_SIZE;
 const CANVAS_HEIGHT = TILE_SIZE * MAP_HEIGHT;
 
 const CHECKER = true;
 
+export const MAX_ITEMS = 8;
+
+/** What a click on the board edits: the starting layout, end positions, floor items, or which NPC is red-x'd. */
+export type Tool = "start" | "goal" | "item" | "redx";
+
 export class LineOfSight {
+  tool: Tool = "start";
+  /** Floor items that can be clicked to red-x. */
+  items: Coordinates[] = [];
+  /** Tiles NPCs should end on. Those without an entry may end anywhere. */
+  goals = new Map<Mob, Coordinates>();
+  goalPlayer: Coordinates | null = null;
+  /** A solve being shown in place of the layout. */
+  playback: Playback | null = null;
+  playbackTick = 0;
+  /** The NPC being attacked: it does not move while the player is under it. Others wander randomly. */
+  redX: Mob | null = null;
+  /**
+   * Tiles NPCs and the player currently block, or null before the first tick. Blocking outlives
+   * the tick: running through an NPC unblocks its tiles, and it only blocks them
+   * again when it next tries to move. Others can step in meanwhile, which stacks them.
+   */
+  private clip: Set<number> | null = null;
+  private lastPlayer: Coordinates | null = null;
+  private playbackTimer: ReturnType<typeof setTimeout> | null = null;
+  private draggingGoal: { target: Mob | "player"; offset: Coordinates } | null = null;
+  onNotice: (message: string) => void = () => {};
 
   /**
    * Current selection mode.
@@ -123,6 +153,10 @@ export class LineOfSight {
   }
 
   public toggleAutoReplay() {
+    if (this.playback) {
+      this.setPlaying(!this.playbackTimer);
+      return;
+    }
     if (this.replayAuto) {
       clearTimeout(this.replayAuto);
       this.replayAuto = null;
@@ -178,6 +212,149 @@ export class LineOfSight {
     });
   }
 
+  public showPlayback(playback: Playback) {
+    this.stopReplay();
+    this.playback = null;
+    this.reset();
+    this.stepStartPosition = null;
+    this.playback = playback;
+    this.simulatePlayback(0);
+    this.setPlaying(true);
+    this.drawWave();
+  }
+
+  /** Put the board where `tick` ticks of the solve lead, by playing them. */
+  private simulatePlayback(tick: number) {
+    const { frames } = this.playback!;
+    this.restoreLayout();
+    const place = ({ x, y }: { x: number; y: number }) => (this.selected = [x, y]);
+    place(frames[0].player);
+    for (let t = 1; t <= tick; t++) {
+      const { player, action, via, redX } = frames[t];
+      if (action?.type === "attack") this.redX = this.mobs[action.mob];
+      this.simulateTick(redX);
+      place(player);
+      this.movePlayer(via);
+    }
+    this.playbackTick = tick;
+  }
+
+  public stopPlayback() {
+    this.setPlaying(false);
+    if (this.playback) {
+      const { x, y } = this.playback.frames[0].player;
+      this.playback = null;
+      this.restoreLayout();
+      this.selected = [x, y];
+    }
+    this.playbackTick = 0;
+    this.drawWave();
+  }
+
+  public seekPlayback(tick: number) {
+    if (!this.playback) return;
+    this.setPlaying(false);
+    this.simulatePlayback(Math.max(0, Math.min(this.playback.frames.length - 1, tick)));
+    this.drawWave();
+  }
+
+  private setPlaying(playing: boolean) {
+    if (this.playbackTimer) clearTimeout(this.playbackTimer);
+    this.playbackTimer = null;
+    if (playing && this.playback) {
+      const { length } = this.playback.frames;
+      // Dwell on the end before starting over.
+      const wait = this.playbackTick === length - 1 ? 1800 : 600;
+      this.playbackTimer = setTimeout(() => {
+        this.simulatePlayback((this.playbackTick + 1) % length);
+        this.setPlaying(true);
+        this.drawWave();
+      }, wait);
+    }
+    this.updateUi();
+  }
+
+  public setTool(tool: Tool) {
+    this.stopPlayback();
+    // Red-x'ing is something you do part way through.
+    if (tool !== "redx") this.reset();
+    this.tool = tool;
+    this.mode = MODE_PLAYER;
+    this.drawWave();
+  }
+
+  /** Replace the whole layout, for example with one from a link. */
+  public load(mobs: Mob[], player: Coordinates | null, fromWaveStart = false) {
+    this.stopPlayback();
+    this.stopReplay();
+    this.mobs = mobs;
+    this.sortMobs();
+    this.redX = null;
+    this.goals.clear();
+    this.goalPlayer = null;
+    this.items = [];
+    this.tool = "start";
+    this.mode = MODE_PLAYER;
+    this.stepStartPosition = null;
+    this.selected = player ? [...player] : [...B5_ORIGIN_TILE];
+    this.fromWaveStart = fromWaveStart;
+    this.reset();
+  }
+
+  public clearItems() {
+    this.stopPlayback();
+    this.items = [];
+    this.drawWave();
+  }
+
+  public clearGoals() {
+    this.stopPlayback();
+    this.goals.clear();
+    this.goalPlayer = null;
+    this.drawWave();
+  }
+
+  /** The board tile under a pointer, however large the canvas is shown. */
+  private tileAt(e: React.MouseEvent): Coordinates {
+    const { width } = this.mapElement!.getBoundingClientRect();
+    const scale = CANVAS_WIDTH / (width || CANVAS_WIDTH) / TILE_SIZE;
+    return [Math.floor(e.nativeEvent.offsetX * scale), Math.floor(e.nativeEvent.offsetY * scale)];
+  }
+
+  private mobAt(x: number, y: number, at: (mob: Mob) => Coordinates | undefined) {
+    return this.mobs.find((mob) => {
+      const tile = at(mob);
+      return tile && this.doesCollide(x, y, 1, tile[0], tile[1], NPC_INFO[mob[2]].size);
+    });
+  }
+
+  private toggleItem([x, y]: Coordinates) {
+    const index = this.items.findIndex((item) => item[0] === x && item[1] === y);
+    if (index >= 0) this.items.splice(index, 1);
+    else if (this.isPillar(x, y)) this.onNotice("Items can only go on floor tiles.");
+    else if (this.items.length >= MAX_ITEMS) this.onNotice(`At most ${MAX_ITEMS} items.`);
+    else this.items.push([x, y]);
+  }
+
+  /** Pick up an end position, or make one from where the NPC or player starts. */
+  private grabGoal([x, y]: Coordinates) {
+    const onPlayer = (tile: Coordinates | null) => !!tile && tile[0] === x && tile[1] === y;
+    const placed = this.mobAt(x, y, (mob) => this.goals.get(mob));
+    if (onPlayer(this.goalPlayer)) this.draggingGoal = { target: "player", offset: [0, 0] };
+    else if (placed) {
+      const [gx, gy] = this.goals.get(placed)!;
+      this.draggingGoal = { target: placed, offset: [x - gx, y - gy] };
+    } else if (!this.goalPlayer && onPlayer(this.selected)) {
+      this.draggingGoal = { target: "player", offset: [0, 0] };
+      this.goalPlayer = [x, y];
+    } else {
+      const mob = this.mobAt(x, y, (m) => (this.goals.has(m) ? undefined : [m[0], m[1]]));
+      if (!mob) return;
+      this.goals.set(mob, [mob[0], mob[1]]);
+      this.draggingGoal = { target: mob, offset: [x - mob[0], y - mob[1]] };
+    }
+  }
+
   /**
    * Subscribe to changes in the state exposed by this LOS instance.
    */
@@ -224,8 +401,20 @@ export class LineOfSight {
       isReplaying: !!this.replayAuto,
       hasReplay: !!this.replay && this.replayTick !== null && !!this.replay[this.replayTick],
       replayLength: this.replay?.length ?? null,
+      playbackLength: this.playback ? this.playback.frames.length - 1 : null,
+      playbackTick: this.playbackTick,
+      isPlaying: !!this.playbackTimer,
+      tool: this.tool,
+      // Changes whenever a solve of the previous layout would no longer apply.
+      layout: JSON.stringify([
+        this.mobs.map((mob) => [mob[3], mob[4], mob[2], mob[7] ?? null, this.goals.get(mob) ?? null]),
+        this.stepStartPosition ?? this.selected,
+        this.goalPlayer,
+        this.items,
+        this.fromWaveStart,
+      ]),
       hasNpcs: this.mobs.length > 0,
-      canSaveReplay: !this.replayAuto && this.tape.length > 0 && this.tape.length <= 32,
+      canSaveReplay: !this.playback && !this.replayAuto && this.tape.length > 0 && this.tape.length <= 32,
       replayTick: this.replayTick ?? 0
     }
     // check if any UI state has changed
@@ -237,6 +426,8 @@ export class LineOfSight {
   }
 
   public handleKeyDown(e: KeyboardEvent) {
+    if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
+    if (e.keyCode === 38 || e.keyCode === 40) e.preventDefault();
     switch (e.keyCode) {
       case 38:
         this.step(true);
@@ -248,11 +439,23 @@ export class LineOfSight {
   };
 
   public onCanvasMouseDown(e: React.MouseEvent) {
-    var x = e.nativeEvent.offsetX;
-    var y = e.nativeEvent.offsetY;
+    const [x, y] = this.tileAt(e);
     var selectedNpcIndex = null;
-    x = Math.floor(x / TILE_SIZE);
-    y = Math.floor(y / TILE_SIZE);
+    if (this.playback) {
+      if (x >= MAP_WIDTH) this.seekPlayback(y + 1);
+      else this.stopPlayback();
+      return;
+    }
+    if (this.tool !== "start" && x < MAP_WIDTH) {
+      if (this.tool === "item") this.toggleItem([x, y]);
+      else if (this.tool === "goal") this.grabGoal([x, y]);
+      else {
+        const mob = this.mobAt(x, y, (m) => [m[0], m[1]]);
+        this.redX = !mob || mob === this.redX ? null : mob;
+      }
+      this.drawWave();
+      return;
+    }
     if (x < MAP_WIDTH) {
       if (this.replay) {
         this.stopReplay();
@@ -286,26 +489,31 @@ export class LineOfSight {
   };
 
   public onCanvasMouseUp(e: React.MouseEvent) {
-    var x = e.nativeEvent.offsetX;
-    var y = e.nativeEvent.offsetY;
-    x = Math.floor(x / TILE_SIZE);
-    y = Math.floor(y / TILE_SIZE);
+    const [x, y] = this.tileAt(e);
     if (this.tapeSelectionRange?.length === 1) {
       if (x >= MAP_WIDTH && x <= CANVAS_WIDTH && y >= 0 && y <= CANVAS_HEIGHT) {
         const endY = Math.min(y + 1, this.tape.length);
         this.tapeSelectionRange = [this.tapeSelectionRange[0], endY];
       }
     }
+    this.draggingGoal = null;
     this.draggingNpcIndex = null;
     this.draggingNpcOffset = null;
     this.drawWave();
   };
 
   public onCanvasDblClick(e: React.MouseEvent) {
-    var x = e.nativeEvent.offsetX;
-    var y = e.nativeEvent.offsetY;
-    x = Math.floor(x / TILE_SIZE);
-    y = Math.floor(y / TILE_SIZE);
+    const [x, y] = this.tileAt(e);
+    if (this.playback) return;
+    if (this.tool !== "start") {
+      if (this.tool === "goal") {
+        const mob = this.mobAt(x, y, (m) => this.goals.get(m));
+        if (this.goalPlayer?.[0] === x && this.goalPlayer[1] === y) this.goalPlayer = null;
+        else if (mob) this.goals.delete(mob);
+        this.drawWave();
+      }
+      return;
+    }
     if (x < MAP_WIDTH) {
       for (var i = 0; i < this.mobs.length; i++) {
         if (this.doesCollide(x, y, 1, this.mobs[i][0], this.mobs[i][1], NPC_INFO[this.mobs[i][2]].size)) {
@@ -319,10 +527,8 @@ export class LineOfSight {
 
   public onCanvasRightClick(e: React.MouseEvent) {
     e.preventDefault();
-    var x = e.nativeEvent.offsetX;
-    var y = e.nativeEvent.offsetY;
-    x = Math.floor(x / TILE_SIZE);
-    y = Math.floor(y / TILE_SIZE);
+    const [x, y] = this.tileAt(e);
+    if (this.playback || this.tool !== "start") return false;
     if (x < MAP_WIDTH) {
       for (var i = 0; i < this.mobs.length; i++) {
         if (this.doesCollide(x, y, 1, this.mobs[i][0], this.mobs[i][1], NPC_INFO[this.mobs[i][2]].size)) {
@@ -359,6 +565,8 @@ export class LineOfSight {
   };
 
   public onCanvasMouseWheel(e: React.WheelEvent) {
+    // Scrolling the page must not disturb a solve or the goals being edited.
+    if ((this.tool === "goal" || this.tool === "item") && !this.playback) return;
     if (e.deltaY > 0) {
       this.step();
       this.drawWave();
@@ -379,11 +587,19 @@ export class LineOfSight {
 
   public onCanvasMouseMove(e: React.MouseEvent) {
     // dragging
-    var x = e.nativeEvent.offsetX;
-    var y = e.nativeEvent.offsetY;
-    x = Math.floor(x / TILE_SIZE);
-    y = Math.floor(y / TILE_SIZE);
+    const [x, y] = this.tileAt(e);
     if (x < 0 || x >= MAP_WIDTH || y < 0 || y > MAP_HEIGHT) {
+      return;
+    }
+    if (this.playback || this.tool !== "start") {
+      this.mapElement!.style.cursor = this.playback ? "auto" : "pointer";
+      if (this.draggingGoal && e.buttons & 0x1) {
+        const { target, offset } = this.draggingGoal;
+        const tile: Coordinates = [x - offset[0], y - offset[1]];
+        if (target === "player") this.goalPlayer = tile;
+        else this.goals.set(target, tile);
+        this.drawWave();
+      }
       return;
     }
     var mouseIcon = "auto";
@@ -403,6 +619,7 @@ export class LineOfSight {
     if (e.buttons & 0x1) {
       // holding left button
       if (this.draggingNpcIndex !== null && this.draggingNpcOffset !== null) {
+        this.clip = null;
         this.mobs[this.draggingNpcIndex][0] = x - this.draggingNpcOffset[0];
         this.mobs[this.draggingNpcIndex][1] = y - this.draggingNpcOffset[1];
         this.mobs[this.draggingNpcIndex][3] = x - this.draggingNpcOffset[0];
@@ -478,7 +695,7 @@ export class LineOfSight {
     }
 
     copyQ(url);
-    alert("Spawn URL Copied!");
+    this.onNotice("Spawn link copied.");
   }
 
   private getReplayData(): ReplayData {
@@ -516,7 +733,7 @@ export class LineOfSight {
   public copyReplayURL() {
     var url = getReplayURL(this.getReplayData(), this.fromWaveStart);
     copyQ(url);
-    alert("Replay URL Copied!");
+    this.onNotice("Replay link copied.");
   }
 
   public togglePlayerLoS() {
@@ -542,6 +759,9 @@ export class LineOfSight {
   }
 
   private removeMob(index: number) {
+    if (this.redX === this.mobs[index]) this.redX = null;
+    this.clip = null;
+    this.goals.delete(this.mobs[index]);
     this.mobs.splice(index, 1);
     this.tape = this.tape.map((entries) => {
       return entries.filter((_mobData, i) => i !== index);
@@ -642,11 +862,64 @@ export class LineOfSight {
     return true;
   }
 
-  private legalPosition(x: number, y: number, size: number, index: number) {
+  private static key = (x: number, y: number) => y * 64 + x;
+
+  private footprint(x: number, y: number, size: number) {
+    const keys: number[] = [];
+    for (let dx = 0; dx < size; dx++) for (let dy = 0; dy < size; dy++) keys.push(LineOfSight.key(x + dx, y - dy));
+    return keys;
+  }
+
+  private getClip() {
+    if (!this.clip) {
+      const [x, y] = this.lastPlayer ?? this.selected;
+      this.clip = new Set(this.mobs.flatMap(([mx, my, t]) => this.footprint(mx, my, NPC_INFO[t].size)));
+      this.clip.add(LineOfSight.key(x, y));
+    }
+    return this.clip;
+  }
+
+  /** NPC tiles the player has run through and nothing blocks at the moment. */
+  public clearedTiles(): Coordinates[] {
+    const { clip } = this;
+    if (!clip) return [];
+    const [x, y] = this.lastPlayer ?? this.selected;
+    const player = LineOfSight.key(x, y);
+    const cleared = this.mobs
+      .flatMap(([mx, my, t]) => this.footprint(mx, my, NPC_INFO[t].size))
+      .filter((key) => key === player || !clip.has(key));
+    return [...new Set(cleared)].map((key) => [key % 64, Math.floor(key / 64)]);
+  }
+
+  /**
+   * Unblock the tiles the player ran over to get to `selected`. `via` is the tile
+   * in between; when it is not given, it is the one the game's pathing takes.
+   */
+  private movePlayer(via?: { x: number; y: number } | null) {
+    const from = this.lastPlayer;
+    const [x, y] = this.selected;
+    this.lastPlayer = [x, y];
+    if (!from || (from[0] === x && from[1] === y)) return;
+    const clip = this.getClip();
+    clip.delete(LineOfSight.key(from[0], from[1]));
+    if (via === undefined && Math.max(Math.abs(x - from[0]), Math.abs(y - from[1])) <= 2) {
+      const arena = getArena();
+      try {
+        const start = arena.tile(fromLosPoint({ x: from[0], y: from[1] }));
+        const move = arena.moves[start][arena.moveOf[start * arena.count + arena.tile(fromLosPoint({ x, y }))]];
+        via = move.mid < 0 ? null : toLosPoint(arena.point(move.mid));
+      } catch {
+        // Off the arena floor, where the board lets you put the player but the game does not.
+      }
+    }
+    if (via) clip.delete(LineOfSight.key(via.x, via.y));
+    clip.add(LineOfSight.key(x, y));
+  }
+
+  private legalPosition(x: number, y: number, size: number) {
     if (y - (size - 1) < 0 || x + (size - 1) > MAP_WIDTH) {
       return false;
     }
-    var collision = false;
     for (var i = 0; i < PILLAR_COORDS.length; i++) {
       if (this.doesCollide(x, y, size, PILLAR_COORDS[i][0], PILLAR_COORDS[i][1], 3)) {
         return false;
@@ -662,17 +935,8 @@ export class LineOfSight {
         }
       }
     }
-    for (var i = 0; i < this.mobs.length; i++) {
-      if (this.mobs[i][2] < 8) {
-        if (
-          i != index &&
-          this.doesCollide(x, y, size, this.mobs[i][0], this.mobs[i][1], NPC_INFO[this.mobs[i][2]].size)
-        ) {
-          return false;
-        }
-      }
-    }
-    return !collision;
+    const clip = this.getClip();
+    return !this.footprint(x, y, size).some((key) => clip.has(key));
   }
 
   private sortMobs() {
@@ -712,6 +976,7 @@ export class LineOfSight {
           newMob.push(this.modeExtra);
         }
 
+        this.clip = null;
         this.mobs.push(newMob);
         this.sortMobs();
         // Only reset mode after successfully placing an NPC
@@ -740,7 +1005,7 @@ export class LineOfSight {
     }
   }
 
-  private moveMobs(canMove: boolean, canGainLos: boolean) {
+  private moveMobs(canMove: boolean, canGainLos: boolean, redXActive: boolean) {
     for (var i = 0; i < this.mobs.length; i++) {
       if (this.mobs[i][2] < 8) {
         var mob = this.mobs[i];
@@ -751,26 +1016,35 @@ export class LineOfSight {
           const { size: s, range: r } = NPC_INFO[t];
 
         if (canMove && !(canGainLos && this.hasLOS(x, y, this.selected[0], this.selected[1], s, r, true))) {
-          var dx = x + Math.sign(this.selected[0] - x);
-          var dy = y + Math.sign(this.selected[1] - y);
-          //allows corner safespotting
-          if (this.doesCollide(dx, dy, s, this.selected[0], this.selected[1], 1)) {
+          let dx = x + Math.sign(this.selected[0] - x);
+          let dy = y + Math.sign(this.selected[1] - y);
+          if (this.doesCollide(x, y, s, this.selected[0], this.selected[1], 1)) {
+            // a red-x'd NPC does not even try to move, so it does not block its tiles again either
+            if (redXActive && mob === this.redX) continue;
+            const [stepX, stepY] = [[1, 0], [-1, 0], [0, 1], [0, -1]][Math.floor(Math.random() * 4)];
+            dx = x + stepX;
+            dy = y + stepY;
+          } else if (this.doesCollide(dx, dy, s, this.selected[0], this.selected[1], 1)) {
+            //allows corner safespotting
             dy = mob[1];
           }
+          const clip = this.getClip();
+          this.footprint(x, y, s).forEach((key) => clip.delete(key));
           // 1x1 cannot cut corners around pillars for some reason
           if (
-            this.legalPosition(dx, dy, s, i) &&
+            this.legalPosition(dx, dy, s) &&
             (s > 1 ||
-              (this.legalPosition(dx, y, s, i) && this.legalPosition(x, dy, s, i)))
+              (this.legalPosition(dx, y, s) && this.legalPosition(x, dy, s)))
           ) {
             // move diagonally
             mob[0] = dx;
             mob[1] = dy;
-          } else if (this.legalPosition(dx, y, s, i)) {
+          } else if (this.legalPosition(dx, y, s)) {
             mob[0] = dx;
-          } else if (this.legalPosition(x, dy, s, i)) {
+          } else if (this.legalPosition(x, dy, s)) {
             mob[1] = dy;
           }
+          this.footprint(mob[0], mob[1], s).forEach((key) => clip.add(key));
         }
       }
     }
@@ -930,12 +1204,25 @@ export class LineOfSight {
   }
 
   public step(draw: boolean = false) {
+    if (this.playback) {
+      this.seekPlayback((this.playbackTick + 1) % this.playback.frames.length);
+      return;
+    }
     // Capture the player's position when stepping begins
     if (this.tickCount === 0 && !this.replay) {
       this.stepStartPosition = [...this.selected];
     }
 
     this.advanceReplay();
+    this.simulateTick(true);
+    if (draw) {
+      this.drawWave();
+    }
+  }
+
+  /** One NPC tick, reacting to where the player now is. The red-x only holds while the player is busy. */
+  private simulateTick(redXActive: boolean) {
+    this.movePlayer();
 
     if (this.mode == 0 && this.mobs.length > 0) {
       const canAttack = this.fromWaveStart ? this.tickCount >= DELAY_FIRST_ATTACK_TICKS : true;
@@ -943,7 +1230,7 @@ export class LineOfSight {
       const canGainLos = this.fromWaveStart ? this.tickCount > 1 : true;
 
       // Move all mobs
-      this.moveMobs(canMove, canGainLos);
+      this.moveMobs(canMove, canGainLos, redXActive);
 
       // Handle manticore charging
       this.handleManticoreCharging(canAttack);
@@ -963,9 +1250,6 @@ export class LineOfSight {
       this.tape.push(line);
     }
     this.tickCount++;
-    if (draw) {
-      this.drawWave();
-    }
   }
 
   private delayAllReadyMantis() {
@@ -1026,19 +1310,32 @@ export class LineOfSight {
   }
 
   public remove() {
-    this.mobs = [];
-    this.stopReplay();
-    this.selected = [...B5_ORIGIN_TILE];
-    this.stepStartPosition = null;
-    const url = new URL(window.location.href);
-    url.search = "";
-    url.hash = "";
-    window.location.href = url.toString();
-    this.reset();
-    this.drawWave();
+    this.load([], null, this.fromWaveStart);
+    // Otherwise reloading would bring back the layout in the link.
+    window.history.replaceState(null, "", window.location.pathname);
   }
 
   public reset() {
+    if (this.playback) {
+      this.seekPlayback(0);
+      return;
+    }
+    this.restoreLayout();
+    if (this.replay) {
+      this.replayTick = 0;
+      this.selected = this.replay[0];
+    } else if (this.stepStartPosition) {
+      // Reset player to position at start of stepping (like replay mode does)
+      this.selected = [...this.stepStartPosition];
+    }
+    this.draggingNpcIndex = null;
+    this.draggingNpcOffset = null;
+    this.cursorLocation = null;
+    this.drawWave();
+  }
+
+  /** Put every NPC back where it started, as if no tick had passed. */
+  private restoreLayout() {
     for (var i = 0; i < this.mobs.length; i++) {
       this.mobs[i][0] = this.mobs[i][3];
       this.mobs[i][1] = this.mobs[i][4];
@@ -1058,20 +1355,14 @@ export class LineOfSight {
     this.playerTape = [];
     this.tapeSelectionRange = null;
     this.tickCount = 0;
-    if (this.replay) {
-      this.replayTick = 0;
-      this.selected = this.replay[0];
-    } else if (this.stepStartPosition) {
-      // Reset player to position at start of stepping (like replay mode does)
-      this.selected = [...this.stepStartPosition];
-    }
-    this.draggingNpcIndex = null;
-    this.draggingNpcOffset = null;
-    this.cursorLocation = null;
-    this.drawWave();
+    this.clip = null;
+    this.lastPlayer = null;
+    this.redX = null;
   }
 
   public setMode(m: number, extra?: MobExtra, initPosition: boolean = false) {
+    if (this.playback) this.stopPlayback();
+    this.tool = "start";
     if (initPosition && this.cursorLocation === null) {
       this.cursorLocation = [...this.selected];
     }
@@ -1112,6 +1403,14 @@ export class LineOfSight {
 
   public drawWave() {
     this.updateUi();
+    if (!this.ctx) return;
+    this.renderWave();
+    if (this.playback) drawPlayback(this.ctx, this, this.playback, this.playbackTick);
+    // Replays, and videos of them, look as they always have.
+    else if (!this.replay) drawSetup(this.ctx, this, this.images);
+  }
+
+  private renderWave() {
     if (!this.ctx || !this.mapElement) {
       return;
     }

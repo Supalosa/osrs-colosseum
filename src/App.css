@@ -24,8 +24,46 @@
   transform: rotate(180deg);
 }
 
+html {
+  /* Tooltips near the edge must not widen the page. */
+  overflow-x: clip;
+  color-scheme: light;
+}
+
 body {
-  width: 860px;
+  overflow-x: clip;
+  max-width: 860px;
+  margin: 0;
+  padding: 12px 16px;
+  box-sizing: border-box;
+  background: #fff;
+  color: #111;
+  font: 14px/1.4 system-ui, sans-serif;
+}
+
+canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  /* Dragging NPCs by touch must not scroll the page. */
+  touch-action: none;
+}
+
+button,
+select,
+input {
+  font: inherit;
+  max-width: 100%;
+}
+
+button[aria-pressed="true"] {
+  background: #111;
+  color: #fff;
+}
+
+:focus-visible {
+  outline: 3px solid #0a5cff;
+  outline-offset: 1px;
 }
 
 .frame {
@@ -33,6 +71,7 @@ body {
   width: 100%;
 
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: center;
   gap: 10px;
@@ -78,6 +117,7 @@ body {
 
 .units-row {
   display: flex;
+  flex-wrap: wrap;
   gap: 10px;
 }
 
@@ -95,4 +135,161 @@ body {
   position: absolute;
   right: 0;
   top: 0;
+}
+
+.solver {
+  margin-bottom: 13px;
+  padding: 10px 12px;
+  border: 2px solid #111;
+  background: #f6f1e4;
+}
+
+.solver-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+}
+
+.solver-row + .solver-row,
+.ticks {
+  margin-top: 10px;
+}
+
+.solver label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.solver button,
+.solver select,
+.solver input:not([type="checkbox"]) {
+  min-height: 32px;
+}
+
+.solve {
+  min-width: 96px;
+  border: 0;
+  background: #b3201a;
+  color: #fff;
+  font-weight: bold;
+  cursor: pointer;
+}
+
+.answer {
+  min-height: 32px;
+}
+
+.answer strong {
+  font-size: 18px;
+}
+
+.problem {
+  color: #a11;
+  font-weight: bold;
+}
+
+.ticks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.tick {
+  position: relative;
+  width: 34px;
+  padding: 0;
+  border: 1px solid #777;
+  background: #fff;
+  color: #111;
+  cursor: pointer;
+}
+
+.tick.walk {
+  background: #ffe600;
+}
+
+.tick.attack {
+  background: #ff9c94;
+}
+
+.tick.take {
+  background: #ffbe3d;
+}
+
+.tick.shift::after {
+  content: "2×";
+  position: absolute;
+  right: 2px;
+  bottom: 0;
+  font-size: 10px;
+  font-weight: bold;
+}
+
+.tick[aria-current="true"] {
+  outline: 3px solid #111;
+}
+
+.tick i {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #c00;
+}
+
+.load input {
+  flex: 1 1 220px;
+}
+
+.notice {
+  position: fixed;
+  bottom: 16px;
+  left: 0;
+  right: 0;
+  text-align: center;
+  pointer-events: none;
+}
+
+.notice span {
+  padding: 8px 14px;
+  background: #111;
+  color: #fff;
+}
+
+@media (pointer: coarse) {
+  .solver button,
+  .solver select,
+  .solver input:not([type="checkbox"]) {
+    min-height: 44px;
+    font-size: 16px;
+  }
+
+  .tick {
+    width: 42px;
+  }
+}
+
+/* On a phone, keep the board and the answer together at the top. */
+@media (max-width: 640px) {
+  #root {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .result {
+    order: -3;
+  }
+
+  .play-frame {
+    order: -2;
+  }
+
+  canvas {
+    order: -1;
+    margin-bottom: 13px;
+  }
 }
